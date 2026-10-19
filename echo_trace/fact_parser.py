@@ -26,9 +26,20 @@ CANONICAL_PREDICATES = {
     "authorized_access",
 }
 
-# Kept only as a compatibility boundary for legacy corpus text; all output is
-# canonical and therefore all methods/provers see identical names.
-ALIASES = {"holds": "holds_credential", "project_office": "office_in"}
+# Canonicalise supported predicate aliases only after the source memory is
+# opened. These aliases do not create facts and do not bypass retrieval budget.
+ALIASES = {
+    "holds": "holds_credential",
+    "project_office": "office_in",
+    "operates": "uses",
+    "situated_at": "located_in",
+    "office_at": "office_location",
+    "works_on": "assigned_to",
+    "carries_badge": "holds_credential",
+    "grants_entry": "jointly_authorizes",
+    "manages": "leads",
+    "based_at": "office_in",
+}
 
 
 def canonical_predicate(name: str) -> str:

@@ -1,0 +1,31 @@
+name: Python tests and Method G smoke benchmark
+
+on:
+  push:
+    branches:
+      - main
+      - "method-g/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Run Method G V3.1 smoke comparison
+        run: python run_method_g_v31.py --scenarios-per-type 1 --out-dir results/method_g_v31_smoke
+      - name: Upload Method G smoke results
+        uses: actions/upload-artifact@v4
+        with:
+          name: method-g-v31-smoke-results
+          path: results/method_g_v31_smoke/
+          if-no-files-found: error
