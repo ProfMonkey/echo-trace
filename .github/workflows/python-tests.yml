@@ -1,4 +1,4 @@
-name: Python tests
+name: Python tests and Method G smoke benchmark
 
 on:
   push:
@@ -21,3 +21,11 @@ jobs:
           python-version: "3.11"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Run Method G V3.1 smoke comparison
+        run: python run_method_g_v31.py --scenarios-per-type 1 --out-dir results/method_g_v31_smoke
+      - name: Upload Method G smoke results
+        uses: actions/upload-artifact@v4
+        with:
+          name: method-g-v31-smoke-results
+          path: results/method_g_v31_smoke/
+          if-no-files-found: error
