@@ -1,0 +1,69 @@
+{
+  "benchmark": "echo-trace synthetic association-evidence retrieval",
+  "report_type": "initial_run_summary",
+  "seed": 20261019,
+  "corpus_size": 10000,
+  "query_count": 200,
+  "scenario_count": 200,
+  "scenario_type_counts": {
+    "direct": 50,
+    "multi_hop": 50,
+    "joint_evidence": 50,
+    "multiple_paths": 50
+  },
+  "timings_are_environment_specific": true,
+  "index_build_seconds": 0.217074,
+  "query_total_seconds": 4.614695,
+  "mean_query_seconds": 0.023073,
+  "mean_scored_candidates_per_query": 9481.0,
+  "overall": {
+    "@5": {
+      "evidence_recall": 0.25,
+      "complete_path_hit_rate": 0.25,
+      "mrr": 0.25
+    },
+    "@10": {
+      "evidence_recall": 0.8854,
+      "complete_path_hit_rate": 0.75,
+      "mrr": 0.374
+    },
+    "@20": {
+      "evidence_recall": 0.9,
+      "complete_path_hit_rate": 0.76,
+      "mrr": 0.374
+    },
+    "@50": {
+      "evidence_recall": 1.0,
+      "complete_path_hit_rate": 1.0,
+      "mrr": 0.374
+    },
+    "@100": {
+      "evidence_recall": 1.0,
+      "complete_path_hit_rate": 1.0,
+      "mrr": 0.374
+    }
+  },
+  "by_scenario_type_at_10": {
+    "direct": {
+      "evidence_recall": 1.0,
+      "complete_path_hit_rate": 1.0,
+      "mrr": 1.0
+    },
+    "joint_evidence": {
+      "evidence_recall": 0.6667,
+      "complete_path_hit_rate": 0.0,
+      "mrr": 0.1667
+    },
+    "multi_hop": {
+      "evidence_recall": 1.0,
+      "complete_path_hit_rate": 1.0,
+      "mrr": 0.1643
+    },
+    "multiple_paths": {
+      "evidence_recall": 0.875,
+      "complete_path_hit_rate": 1.0,
+      "mrr": 0.1652
+    }
+  },
+  "interpretation": "These are retrieval-only metrics on a synthetic corpus. Complete-path hit rate means all labeled memory IDs for at least one gold path appeared in top-k; it does not validate logical entailment. The relatively low top-10 complete-path hit rate for joint evidence is a useful baseline failure case, not a claim about real-world performance."
+}
