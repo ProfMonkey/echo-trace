@@ -8,10 +8,9 @@ has been opened and parsed by the shared access gateway.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..budget import SearchBudget
-from ..fact_parser import Fact
 from ..proof_engine import Atom, ProofEngine, Rule, _unify
 from .common import PreparedCorpus, _tokens, finalise, proof_if_available, target_atom
 
@@ -36,12 +35,21 @@ _MAX_STATES_PER_RULE = 64
 
 
 @dataclass
-class _Task:
-    rule: Rule
-    premise_index: int
-    env: dict[str, str]
+class _CandidateTask:
+    branch_index: int
+    envs: list[dict[str, str]]
     candidates: list[str]
     cursor: int = 0
+
+
+@dataclass
+class _Branch:
+    rule: Rule
+    premise_index: int
+    states: list[dict[str, str]]
+    next_states: list[dict[str, str]] = field(default_factory=list)
+    pending_tasks: int = 0
+    done: bool = False
 
 
 def _grounded_args(atom: Atom, env: dict[str, str]) -> list[str]:
@@ -106,13 +114,24 @@ def _ranked_candidates(
     return [item[3] for item in ranked]
 
 
+def _dedupe_envs(envs: list[dict[str, str]]) -> list[dict[str, str]]:
+    unique: dict[tuple[tuple[str, str], ...], dict[str, str]] = {}
+    for env in envs:
+        unique.setdefault(tuple(sorted(env.items())), env)
+        if len(unique) >= _MAX_STATES_PER_RULE:
+            break
+    return list(unique.values())
+
+
 def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) -> dict:
     """Run G under the V3 strict-access contract.
 
     1. Probe direct evidence using lexical and relation-surface variants.
     2. Backward-chain from the target into alternative rule premises.
-    3. Prioritise newly grounded next premises, while round-robin scheduling
-       alternative rules so one dead-end branch cannot monopolise the queue.
+    3. Treat each rule as an OR branch and each rule's premises as AND steps.
+       Candidate openings are interleaved across branches; a newly grounded
+       dependent premise is explored after the current premise's candidates
+       have been examined.
     4. Verify only facts belonging to opened memories.
     """
     if not isinstance(max_opened_memories, int) or max_opened_memories < 0:
@@ -122,9 +141,25 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
     wanted = target_atom(target)
     engine = ProofEngine()
 
+    # Cache retrieval rankings by the actual query terms, not by unrelated
+    # bindings carried in a proof state. This avoids repeating full raw-text
+    # index scans when two states ask the same premise query.
+    ranking_cache: dict[tuple[bool, tuple[tuple[str, ...], ...]], list[str]] = {}
+
+    def signature(atom: Atom, env: dict[str, str]) -> tuple[tuple[str, ...], ...]:
+        return tuple(sorted(tuple(sorted(query)) for query in _query_sets(atom, env)))
+
+    def ranked(atom: Atom, env: dict[str, str], *, direct_fallback: bool = False) -> list[str]:
+        key = (direct_fallback, signature(atom, env))
+        if key not in ranking_cache:
+            ranking_cache[key] = _ranked_candidates(
+                prepared, atom, env, direct_fallback=direct_fallback
+            )
+        return ranking_cache[key]
+
     # Stage 1: direct lexical retrieval (A-style). Endpoint-only candidates are
     # a fallback, and are probed only briefly before rule-guided search begins.
-    direct_ids = _ranked_candidates(prepared, wanted, {}, direct_fallback=True)
+    direct_ids = ranked(wanted, {}, direct_fallback=True)
     direct_cap = min(_DIRECT_PROBE_CAP, max_opened_memories)
     for memory_id in direct_ids[:direct_cap]:
         opened = prepared.open(memory_id, budget)
@@ -134,41 +169,74 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
         if proof:
             return finalise(prepared, target, budget, proof)
 
-    # Stage 2: backward proof-state search (D + F). Facts are never read from
-    # text_tokens; only PreparedCorpus.open() supplies parseable facts.
-    queue: deque[_Task] = deque()
-    scheduled: set[tuple[str, int, tuple[tuple[str, str], ...]]] = set()
-    state_counts: dict[tuple[str, int], int] = {}
+    # Stage 2: backward proof-state search (D + F). The shared access gateway
+    # is the only source of facts; ranking never inspects structured fact data.
+    branches: list[_Branch] = [
+        _Branch(rule=rule, premise_index=0, states=[base_env])
+        for rule, base_env in engine.relevant_rules(wanted)
+        if rule.premises
+    ]
+    queue: deque[_CandidateTask] = deque()
 
-    def enqueue(rule: Rule, premise_index: int, env: dict[str, str], *, priority: bool) -> None:
-        state_key = (rule.name, premise_index, tuple(sorted(env.items())))
-        if state_key in scheduled:
+    def start_stage(branch_index: int) -> None:
+        branch = branches[branch_index]
+        if branch.done or branch.premise_index >= len(branch.rule.premises):
+            branch.done = True
             return
-        count_key = (rule.name, premise_index)
-        if state_counts.get(count_key, 0) >= _MAX_STATES_PER_RULE:
+
+        premise = branch.rule.premises[branch.premise_index]
+        groups: dict[tuple[tuple[str, ...], ...], list[dict[str, str]]] = {}
+        for env in _dedupe_envs(branch.states):
+            groups.setdefault(signature(premise, env), []).append(env)
+
+        tasks: list[_CandidateTask] = []
+        for query_signature, envs in groups.items():
+            if not budget.expand():
+                branch.done = True
+                return
+            key = (False, query_signature)
+            if key not in ranking_cache:
+                ranking_cache[key] = _ranked_candidates(prepared, premise, envs[0])
+            candidates = ranking_cache[key]
+            if candidates:
+                tasks.append(_CandidateTask(
+                    branch_index=branch_index,
+                    envs=_dedupe_envs(envs),
+                    candidates=candidates,
+                ))
+
+        if not tasks:
+            branch.done = True
             return
-        premise = rule.premises[premise_index]
-        if not budget.expand():
-            return
-        candidates = _ranked_candidates(prepared, premise, env)
-        if not candidates:
-            return
-        scheduled.add(state_key)
-        state_counts[count_key] = state_counts.get(count_key, 0) + 1
-        task = _Task(rule, premise_index, dict(env), candidates)
-        if priority:
-            queue.appendleft(task)
-        else:
+        branch.pending_tasks = len(tasks)
+        for task in tasks:
             queue.append(task)
 
-    for rule, base_env in engine.relevant_rules(wanted):
+    def finish_task(branch_index: int) -> None:
+        branch = branches[branch_index]
+        branch.pending_tasks -= 1
+        if branch.pending_tasks > 0 or branch.done:
+            return
+
+        next_states = _dedupe_envs(branch.next_states)
+        branch.next_states = []
+        if not next_states or branch.premise_index + 1 >= len(branch.rule.premises):
+            branch.done = True
+            return
+        branch.premise_index += 1
+        branch.states = next_states
+        start_stage(branch_index)
+
+    for branch_index in range(len(branches)):
         if max_opened_memories == 0:
-            break
-        enqueue(rule, 0, base_env, priority=False)
+            branches[branch_index].done = True
+            continue
+        start_stage(branch_index)
 
     while queue and len(budget.opened_ids) < max_opened_memories:
         task = queue.popleft()
-        if task.cursor >= len(task.candidates):
+        branch = branches[task.branch_index]
+        if branch.done or task.cursor >= len(task.candidates):
             continue
 
         memory_id = task.candidates[task.cursor]
@@ -181,20 +249,22 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
         if proof:
             return finalise(prepared, target, budget, proof)
 
-        premise = task.rule.premises[task.premise_index]
-        for fact in opened:
-            if fact.predicate != premise.predicate:
+        premise = branch.rule.premises[branch.premise_index]
+        for item in opened:
+            if item.predicate != premise.predicate:
                 continue
-            extended = _unify(premise.args, fact.args, task.env)
-            if extended is None:
-                continue
-            next_index = task.premise_index + 1
-            if next_index < len(task.rule.premises):
-                # A grounded bridge immediately prioritises its dependent
-                # premise (e.g. uses(P,W) -> located_in(W,B)).
-                enqueue(task.rule, next_index, extended, priority=True)
+            for env in task.envs:
+                extended = _unify(premise.args, item.args, env)
+                if extended is None:
+                    continue
+                state_key = tuple(sorted(extended.items()))
+                existing = {tuple(sorted(state.items())) for state in branch.next_states}
+                if state_key not in existing and len(branch.next_states) < _MAX_STATES_PER_RULE:
+                    branch.next_states.append(extended)
 
         if task.cursor < len(task.candidates):
             queue.append(task)
+        else:
+            finish_task(task.branch_index)
 
     return finalise(prepared, target, budget)
