@@ -7,7 +7,7 @@ has been opened and parsed by the shared access gateway.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 from ..budget import SearchBudget
@@ -79,10 +79,27 @@ def _query_sets(atom: Atom, env: dict[str, str]) -> list[frozenset[str]]:
     return variants
 
 
+def _intersection_for_tokens(
+    wanted: frozenset[str],
+    postings: dict[str, set[str]],
+) -> set[str]:
+    """Return raw-text IDs containing every query token using an inverted index."""
+    lists = [postings.get(token, set()) for token in wanted]
+    if not lists or any(not values for values in lists):
+        return set()
+    lists.sort(key=len)
+    result = set(lists[0])
+    for values in lists[1:]:
+        result.intersection_update(values)
+        if not result:
+            break
+    return result
+
+
 def _ranked_candidates(
-    prepared: PreparedCorpus,
     atom: Atom,
     env: dict[str, str],
+    postings: dict[str, set[str]],
     *,
     direct_fallback: bool = False,
 ) -> list[str]:
@@ -95,20 +112,22 @@ def _ranked_candidates(
     endpoint searches.
     """
     variants = _query_sets(atom, env)
-    endpoint_tokens = frozenset(_tokens(" ".join(_grounded_args(atom, env))))
-    ranked: list[tuple[int, int, int, str]] = []
+    matched_lengths: dict[str, list[int]] = defaultdict(list)
+    for wanted in variants:
+        for memory_id in _intersection_for_tokens(wanted, postings):
+            matched_lengths[memory_id].append(len(wanted))
 
-    for memory_id, tokens in prepared.text_tokens.items():
-        matches = [wanted for wanted in variants if wanted <= tokens]
-        if matches:
-            ranked.append((
-                0,
-                -len(matches),
-                -max(len(wanted) for wanted in matches),
-                memory_id,
-            ))
-        elif direct_fallback and endpoint_tokens and endpoint_tokens <= tokens:
-            ranked.append((1, 0, 0, memory_id))
+    ranked: list[tuple[int, int, int, str]] = [
+        (0, -len(lengths), -max(lengths), memory_id)
+        for memory_id, lengths in matched_lengths.items()
+    ]
+
+    if direct_fallback:
+        endpoint_tokens = frozenset(_tokens(" ".join(_grounded_args(atom, env))))
+        if endpoint_tokens:
+            for memory_id in _intersection_for_tokens(endpoint_tokens, postings):
+                if memory_id not in matched_lengths:
+                    ranked.append((1, 0, 0, memory_id))
 
     ranked.sort()
     return [item[3] for item in ranked]
@@ -130,7 +149,7 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
     2. Backward-chain from the target into alternative rule premises.
     3. Treat each rule as an OR branch and each rule's premises as AND steps.
        Candidate openings are interleaved across branches; a newly grounded
-       dependent premise is explored after the current premise's candidates
+       dependent premise is considered after the current premise's candidates
        have been examined.
     4. Verify only facts belonging to opened memories.
     """
@@ -141,9 +160,15 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
     wanted = target_atom(target)
     engine = ProofEngine()
 
-    # Cache retrieval rankings by the actual query terms, not by unrelated
-    # bindings carried in a proof state. This avoids repeating full raw-text
-    # index scans when two states ask the same premise query.
+    # This is a raw-text inverted index only. It contains no parsed facts and
+    # is rebuilt for the current search session so no method/session state leaks.
+    postings: dict[str, set[str]] = defaultdict(set)
+    for memory_id, tokens in prepared.text_tokens.items():
+        for token in tokens:
+            postings[token].add(memory_id)
+
+    # Cache retrieval rankings by actual query terms, not by unrelated bindings
+    # carried in a proof state.
     ranking_cache: dict[tuple[bool, tuple[tuple[str, ...], ...]], list[str]] = {}
 
     def signature(atom: Atom, env: dict[str, str]) -> tuple[tuple[str, ...], ...]:
@@ -153,7 +178,7 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
         key = (direct_fallback, signature(atom, env))
         if key not in ranking_cache:
             ranking_cache[key] = _ranked_candidates(
-                prepared, atom, env, direct_fallback=direct_fallback
+                atom, env, postings, direct_fallback=direct_fallback
             )
         return ranking_cache[key]
 
@@ -196,7 +221,7 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
                 return
             key = (False, query_signature)
             if key not in ranking_cache:
-                ranking_cache[key] = _ranked_candidates(prepared, premise, envs[0])
+                ranking_cache[key] = _ranked_candidates(premise, envs[0], postings)
             candidates = ranking_cache[key]
             if candidates:
                 tasks.append(_CandidateTask(
