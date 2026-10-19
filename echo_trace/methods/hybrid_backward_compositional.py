@@ -31,7 +31,7 @@ _RELATION_SURFACES: dict[str, tuple[str, ...]] = {
 }
 
 _DIRECT_PROBE_CAP = 2
-_MAX_STATES_PER_RULE = 64
+_MAX_STATES_PER_RULE = 256
 
 
 @dataclass
@@ -148,10 +148,11 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
     1. Probe direct evidence using lexical and relation-surface variants.
     2. Backward-chain from the target into alternative rule premises.
     3. Treat each rule as an OR branch and each rule's premises as AND steps.
-       Candidate openings are interleaved across branches; a newly grounded
-       dependent premise is considered after the current premise's candidates
-       have been examined.
-    4. Verify only facts belonging to opened memories.
+       Candidate openings are interleaved across branches.
+    4. Before retaining a newly bound state, check whether the next missing
+       premise has any raw-text candidate. This backward constraint propagation
+       prunes impossible bridges without reading or parsing unopened facts.
+    5. Verify only facts belonging to opened memories.
     """
     if not isinstance(max_opened_memories, int) or max_opened_memories < 0:
         raise ValueError("max_opened_memories must be a non-negative integer")
@@ -167,15 +168,24 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
         for token in tokens:
             postings[token].add(memory_id)
 
-    # Cache retrieval rankings by actual query terms, not by unrelated bindings
-    # carried in a proof state.
     ranking_cache: dict[tuple[bool, tuple[tuple[str, ...], ...]], list[str]] = {}
+    expanded_queries: set[tuple[bool, tuple[tuple[str, ...], ...]]] = set()
 
     def signature(atom: Atom, env: dict[str, str]) -> tuple[tuple[str, ...], ...]:
         return tuple(sorted(tuple(sorted(query)) for query in _query_sets(atom, env)))
 
-    def ranked(atom: Atom, env: dict[str, str], *, direct_fallback: bool = False) -> list[str]:
+    def ranked(
+        atom: Atom,
+        env: dict[str, str],
+        *,
+        direct_fallback: bool = False,
+        count_expansion: bool = False,
+    ) -> list[str]:
         key = (direct_fallback, signature(atom, env))
+        if count_expansion and key not in expanded_queries:
+            if not budget.expand():
+                return []
+            expanded_queries.add(key)
         if key not in ranking_cache:
             ranking_cache[key] = _ranked_candidates(
                 atom, env, postings, direct_fallback=direct_fallback
@@ -216,13 +226,7 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
 
         tasks: list[_CandidateTask] = []
         for query_signature, envs in groups.items():
-            if not budget.expand():
-                branch.done = True
-                return
-            key = (False, query_signature)
-            if key not in ranking_cache:
-                ranking_cache[key] = _ranked_candidates(premise, envs[0], postings)
-            candidates = ranking_cache[key]
+            candidates = ranked(premise, envs[0], count_expansion=True)
             if candidates:
                 tasks.append(_CandidateTask(
                     branch_index=branch_index,
@@ -275,6 +279,14 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
             return finalise(prepared, target, budget, proof)
 
         premise = branch.rule.premises[branch.premise_index]
+        next_index = branch.premise_index + 1
+        next_premise = (
+            branch.rule.premises[next_index]
+            if next_index < len(branch.rule.premises)
+            else None
+        )
+        existing = {tuple(sorted(state.items())) for state in branch.next_states}
+
         for item in opened:
             if item.predicate != premise.predicate:
                 continue
@@ -282,10 +294,19 @@ def search(prepared: PreparedCorpus, target: dict, *, max_opened_memories: int) 
                 extended = _unify(premise.args, item.args, env)
                 if extended is None:
                     continue
+
+                # Backward constraint propagation: only keep a binding if the
+                # next AND-premise has at least one raw-text candidate. The
+                # candidate remains unopened and cannot support a proof yet.
+                if next_premise is not None and not ranked(
+                    next_premise, extended, count_expansion=True
+                ):
+                    continue
+
                 state_key = tuple(sorted(extended.items()))
-                existing = {tuple(sorted(state.items())) for state in branch.next_states}
                 if state_key not in existing and len(branch.next_states) < _MAX_STATES_PER_RULE:
                     branch.next_states.append(extended)
+                    existing.add(state_key)
 
         if task.cursor < len(task.candidates):
             queue.append(task)
